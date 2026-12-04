@@ -24,7 +24,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Install Kronos dependencies
-        run: pip install -r ../Kronos/requirements.txt --only-binary :all:
+        run: pip install -r ../Kronos/requirements.txt --only-binary ":all:"
 
       - name: Install missing packages
         run: pip install safetensors

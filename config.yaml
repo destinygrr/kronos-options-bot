@@ -24,7 +24,7 @@ instruments:
     exchange: "NSE"
     expiry_day: "Tuesday"   # Monthly only (last Tuesday); weekly discontinued Nov-2024
     expiry_cycle: "monthly"
-    enabled: true
+    enabled: false
 
   SENSEX:
     upstox_key: "BSE_INDEX|SENSEX"
@@ -33,7 +33,7 @@ instruments:
     lot_size: 20            # BSE revision effective Jan-2025 (was 10)
     exchange: "BSE"
     expiry_day: "Thursday"  # Weekly expiry
-    enabled: true
+    enabled: false
     # ASSUMPTION: SENSEX volume is often zero in index feed — data_cleaner will handle this.
 
 # ── Broker ─────────────────────────────────────────────────────────────
@@ -98,8 +98,8 @@ trading:
   no_trade_open_mins: 5        # No trades 9:15–9:20 (price discovery chaos)
   no_trade_close_mins: 15      # No new trades after 15:15
   square_off_time: "15:15"     # Hard square-off for all paper/live positions
-  skip_expiry_day: true        # Skip weekly expiry — theta/gamma extreme
-  skip_event_days: true        # No new trades on any date in event_calendar below
+  skip_expiry_day: false        # Skip weekly expiry — theta/gamma extreme
+  skip_event_days: false        # No new trades on any date in event_calendar below
 
 # Calendar of known high-impact events (add new events here).
 # The whole day is skipped: the calendar has no announcement times, so a

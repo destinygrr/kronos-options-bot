@@ -81,12 +81,12 @@ signal:
 # ── Options Mapper ─────────────────────────────────────────────────────
 options:
   default_strategy:
-    STRONG_BULLISH: "buy_atm_ce"          # or "bull_call_spread"
-    BULLISH: "bull_put_spread"
+    STRONG_BULLISH: "buy_atm_ce"
+    BULLISH: "buy_atm_ce"
     NEUTRAL_HIGH_DISP_LOW_IV: "straddle"
-    NEUTRAL_LOW_DISP_HIGH_IV: "iron_condor"
-    BEARISH: "bear_call_spread"
-    STRONG_BEARISH: "buy_atm_pe"          # or "bear_put_spread"
+    NEUTRAL_LOW_DISP_HIGH_IV: "skip"
+    BEARISH: "buy_atm_pe"
+    STRONG_BEARISH: "buy_atm_pe"
 
   spread_otm_strikes: 1   # Number of ATM steps away for the hedge leg of spreads
 

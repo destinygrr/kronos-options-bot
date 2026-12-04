@@ -29,12 +29,7 @@ jobs:
       - name: Install missing packages
         run: pip install safetensors
 
-      - name: Write Upstox token
-        run: |
-          mkdir -p data
-          echo "${{ secrets.UPSTOX_ACCESS_TOKEN }}" > data/upstox_token.json
-
-      - name: Create .env file
+      - name: Create env file
         run: |
           echo "UPSTOX_API_KEY=${{ secrets.UPSTOX_API_KEY }}" > .env
           echo "UPSTOX_API_SECRET=${{ secrets.UPSTOX_API_SECRET }}" >> .env
@@ -42,6 +37,9 @@ jobs:
           echo "UPSTOX_REDIRECT_URI=https://127.0.0.1:5000/" >> .env
           echo "KRONOS_REPO_PATH=${{ github.workspace }}/../Kronos" >> .env
           echo "LIVE_TRADING=false" >> .env
+
+      - name: Create data folder
+        run: mkdir -p data
 
       - name: Initialise database
         run: python -c "from src.db import init_db; init_db()"

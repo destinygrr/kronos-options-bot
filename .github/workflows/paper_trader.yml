@@ -1,0 +1,60 @@
+name: Kronos Options Paper Trader
+
+on:
+  workflow_dispatch:
+
+jobs:
+  paper-trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout bot repo
+        uses: actions/checkout@v4
+
+      - name: Clone Kronos AI brain
+        run: git clone https://github.com/shiyu-coder/Kronos.git ../Kronos
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install bot dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Kronos dependencies
+        run: pip install -r ../Kronos/requirements.txt --only-binary :all:
+
+      - name: Install missing packages
+        run: pip install safetensors
+
+      - name: Write Upstox token
+        run: |
+          mkdir -p data
+          echo "${{ secrets.UPSTOX_ACCESS_TOKEN }}" > data/upstox_token.json
+
+      - name: Create .env file
+        run: |
+          echo "UPSTOX_API_KEY=${{ secrets.UPSTOX_API_KEY }}" > .env
+          echo "UPSTOX_API_SECRET=${{ secrets.UPSTOX_API_SECRET }}" >> .env
+          echo "UPSTOX_ACCESS_TOKEN=${{ secrets.UPSTOX_ACCESS_TOKEN }}" >> .env
+          echo "UPSTOX_REDIRECT_URI=https://127.0.0.1:5000/" >> .env
+          echo "KRONOS_REPO_PATH=${{ github.workspace }}/../Kronos" >> .env
+          echo "LIVE_TRADING=false" >> .env
+
+      - name: Initialise database
+        run: python -c "from src.db import init_db; init_db()"
+
+      - name: Run paper trader
+        run: python -m src.paper_trader
+
+      - name: Upload trade logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trade-logs
+          path: |
+            data/*.csv
+            data/*.db
+            logs/

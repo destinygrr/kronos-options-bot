@@ -37,6 +37,8 @@ jobs:
           echo "UPSTOX_REDIRECT_URI=https://127.0.0.1:5000/" >> .env
           echo "KRONOS_REPO_PATH=${{ github.workspace }}/../Kronos" >> .env
           echo "LIVE_TRADING=false" >> .env
+          echo "TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}" >> .env
+          echo "TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}" >> .env
 
       - name: Create data folder
         run: mkdir -p data

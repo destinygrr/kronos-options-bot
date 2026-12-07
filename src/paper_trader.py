@@ -1,11 +1,12 @@
 """
 Paper trader — live loop that runs during market hours.
-Every 60 seconds:                          # ← CHANGED LINE 3 (was: Every 5 minutes)
+Every 60 seconds:
   1. Fetch latest bars (history + today's intraday) for all enabled instruments.
   2. Run Kronos forecast → signal → option recommendation.
   3. Log simulated trade to SQLite (no real orders placed).
   4. Send desktop notification on new signal.
-  5. Mark open positions to market.
+  5. Mark open positions to market — exit if SL or target hit.
+     Also fires a Telegram alert if unrealised net P&L crosses ₹1,000.
   6. Square off all positions by 15:15 IST.
 Run:
     python -m src.paper_trader
@@ -27,15 +28,21 @@ from src.signal_engine import SignalEngine
 from src.options_mapper import OptionsMapper
 from src.utils import get_broker, load_config, now_ist, is_market_open, is_event_day
 from src.db import init_db, get_conn
-from src.telegram_alerts import send_entry_alert, send_exit_alert, send_eod_summary   # ← NEW LINE 31
+from src.telegram_alerts import (          # ← UPDATED: added send_mtm_alert
+    send_entry_alert,
+    send_exit_alert,
+    send_eod_summary,
+    send_mtm_alert,
+)
 
 logger = logging.getLogger(__name__)
 
-# ← CHANGED LINE 35 (was: BAR_SETTLE_S = 10, entire 5-min boundary logic removed)
-LOOP_INTERVAL_S = 60   # Check every 60 seconds
+LOOP_INTERVAL_S  = 60      # Check every 60 seconds
+SL_PCT           = 0.20    # Exit if LTP drops 20% below entry
+TARGET_PCT       = 0.40    # Exit if LTP rises 40% above entry
+MTM_ALERT_RS     = 1000.0  # ← NEW: Fire Telegram alert when net P&L crosses ₹1,000
 
 def notify(title: str, message: str) -> None:
-    """Send desktop notification. Silently skips if plyer unavailable."""
     try:
         from plyer import notification
         notification.notify(title=title, message=message, timeout=10)
@@ -50,11 +57,11 @@ class PaperTrader:
         config_path: str = "config.yaml",
         db_path: str = "data/kronos_options.db",
     ):
-        self.broker    = broker
-        self.symbols   = symbols
-        self.cfg       = load_config(config_path)
-        self.db_path   = db_path
-        self.fetcher   = DataFetcher(broker, config_path)
+        self.broker     = broker
+        self.symbols    = symbols
+        self.cfg        = load_config(config_path)
+        self.db_path    = db_path
+        self.fetcher    = DataFetcher(broker, config_path)
         self.forecaster = KronosForecaster(config_path, db_path)
         self.signal_eng = SignalEngine(config_path, db_path)
         self.mapper     = OptionsMapper(broker, config_path, db_path)
@@ -68,7 +75,7 @@ class PaperTrader:
         self.sq_off_time    = dtime(sq_h, sq_m)
         self.no_trade_until = dtime(9, 15 + tc.get("no_trade_open_mins", 5))
         self._open_positions: dict[str, dict] = {}
-        self._expiry_cache: dict[str, tuple] = {}
+        self._expiry_cache:   dict[str, tuple] = {}
         self._abandon_stale_rows()
 
     def _abandon_stale_rows(self) -> None:
@@ -79,7 +86,7 @@ class PaperTrader:
         if n:
             logger.warning("Marked %d OPEN paper trade(s) from a previous run as ABANDONED.", n)
 
-    # ── Main loop ─────────────────────────────────────────────────────
+    # ── Main loop ──────────────────────────────────────────────────────
     def run(self) -> None:
         logger.info("Paper trader started for: %s", self.symbols)
         while True:
@@ -92,14 +99,10 @@ class PaperTrader:
                 self._tick(now)
             except Exception as e:
                 logger.error("Tick error: %s", e, exc_info=True)
-
-            # ← CHANGED LINES (was: complex 5-min boundary sleep logic)
-            # Simple fixed 60-second sleep — checks every minute
             logger.debug("Sleeping %ds until next check.", LOOP_INTERVAL_S)
             time.sleep(LOOP_INTERVAL_S)
 
     def _tick(self, now: datetime) -> None:
-        """Single processing tick: fetch → forecast → signal → log."""
         t = now.time()
         if t >= self.sq_off_time:
             self._square_off_all(now)
@@ -109,7 +112,7 @@ class PaperTrader:
             logger.debug("Waiting for market to settle (before %s).", self.no_trade_until)
             return
         if self.cfg["trading"].get("skip_event_days", True) and is_event_day(now.date(), self.cfg):
-            logger.info("Event day in config — no new trades today.")
+            logger.info("Event day — no new trades today.")
             return
         for symbol in self.symbols:
             if len(self._open_positions) >= self.max_open:
@@ -141,7 +144,7 @@ class PaperTrader:
         lookback = self.cfg["kronos"]["lookback"]
         try:
             df_raw = self.fetcher.fetch_latest_bars(symbol, n_bars=lookback + 50)
-            df = clean(df_raw, symbol=symbol)
+            df     = clean(df_raw, symbol=symbol)
             if len(df) < 20:
                 logger.warning("%s: not enough bars (%d).", symbol, len(df))
                 return
@@ -184,9 +187,9 @@ class PaperTrader:
         return sum(p if l["action"] == "BUY" else -p for l, p in zip(legs, prices))
 
     def _open_paper_position(self, symbol: str, rec: dict, signal: dict, now: datetime) -> None:
-        legs = rec.get("legs", [])
+        legs          = rec.get("legs", [])
         entry_premium = self._net_premium(legs, [l["ltp"] for l in legs])
-        legs_json = json.dumps(legs)
+        legs_json     = json.dumps(legs)
         with get_conn(self.db_path) as conn:
             trade_id = conn.execute(
                 """INSERT INTO paper_trades
@@ -196,11 +199,12 @@ class PaperTrader:
             ).lastrowid
         self._open_positions[symbol] = {
             **rec,
-            "trade_id": trade_id,
-            "entry_time": now.isoformat(),
-            "entry_premium": entry_premium,
-            "signal": signal["signal"],
-            "confidence": signal["confidence"],
+            "trade_id":               trade_id,
+            "entry_time":             now.isoformat(),
+            "entry_premium":          entry_premium,
+            "signal":                 signal["signal"],
+            "confidence":             signal["confidence"],
+            "mtm_alert_1000_sent":    False,   # ← NEW FLAG: ensures alert fires only once
         }
         msg = (f"{rec['strategy']} | confidence={signal['confidence']:.2f} | "
                f"max_loss=₹{rec.get('max_loss_rs', 0):.0f}")
@@ -208,42 +212,39 @@ class PaperTrader:
         if self.notify_on:
             notify(f"New Signal: {symbol}", msg)
 
-        # ── NEW LINES: Telegram Entry Alert ──────────────────────────
-        # ← ADDED FROM HERE (after notify block)
+        # ── Telegram Entry Alert ───────────────────────────────────────
         try:
             inst      = self.cfg["instruments"][symbol]
             lot_size  = inst.get("lot_size", 65)
             leg0      = legs[0]
             ep        = leg0["ltp"]
-            sl        = round(ep * 0.80, 2)          # 20% below entry
-            target    = round(ep * 1.40, 2)          # 40% above entry (1:2 R:R)
+            sl        = round(ep * (1 - SL_PCT), 2)
+            target    = round(ep * (1 + TARGET_PCT), 2)
             capital   = round(ep * lot_size, 2)
             send_entry_alert(
-                symbol      = symbol,
-                strike      = leg0["strike"],
-                option_type = leg0["option_type"],
-                entry_price = ep,
-                lot_size    = lot_size,
-                signal      = signal["signal"],
-                sl          = sl,
-                target      = target,
-                capital_used= capital,
-                expiry      = rec.get("expiry", ""),
+                symbol       = symbol,
+                strike       = leg0["strike"],
+                option_type  = leg0["option_type"],
+                entry_price  = ep,
+                lot_size     = lot_size,
+                signal       = signal["signal"],
+                sl           = sl,
+                target       = target,
+                capital_used = capital,
+                expiry       = rec.get("expiry", ""),
             )
         except Exception as e:
             logger.warning("Telegram entry alert failed: %s", e)
-        # ← ADDED UNTIL HERE
 
     def _square_off_all(self, now: datetime) -> None:
-        """Close all open positions at current prices."""
         if not self._open_positions:
             return
-        logger.info("Squaring off %d positions at %s.", len(self._open_positions), now.strftime("%H:%M"))
+        logger.info("Squaring off %d position(s) at %s.",
+                    len(self._open_positions), now.strftime("%H:%M"))
         for symbol in list(self._open_positions.keys()):
             self._close_position(symbol, now, reason="SQUARE_OFF")
 
-        # ── NEW LINES: Telegram EOD Summary ──────────────────────────
-        # ← ADDED FROM HERE (after all positions closed)
+        # ── Telegram EOD Summary ───────────────────────────────────────
         try:
             today_str = now.strftime("%Y-%m-%d")
             with get_conn(self.db_path) as conn:
@@ -272,10 +273,9 @@ class PaperTrader:
                 send_eod_summary(trades_summary)
         except Exception as e:
             logger.warning("Telegram EOD summary failed: %s", e)
-        # ← ADDED UNTIL HERE
 
     def _result(self, symbol: str, pos: dict, exit_prices: list[float]) -> dict:
-        inst = self.cfg["instruments"][symbol]
+        inst   = self.cfg["instruments"][symbol]
         priced = [
             {"action": l["action"], "lots": l.get("lots", 1),
              "entry_price": l["ltp"], "exit_price": p}
@@ -283,13 +283,13 @@ class PaperTrader:
         ]
         return trade_result(priced, inst["lot_size"], self.cfg, inst.get("exchange", "NSE"))
 
-    def _close_position(self, symbol: str, now: datetime, reason: str = "SIGNAL_EXIT") -> None:
+    def _close_position(self, symbol: str, now: datetime, reason: str = "SIGNAL_EXIT") -> dict:
         pos = self._open_positions.pop(symbol, None)
         if not pos:
-            return
-        exit_prices   = self._fetch_leg_ltps(symbol, pos["legs"], pos["expiry"])
-        exit_premium  = self._net_premium(pos["legs"], exit_prices)
-        res           = self._result(symbol, pos, exit_prices)
+            return {}
+        exit_prices  = self._fetch_leg_ltps(symbol, pos["legs"], pos["expiry"])
+        exit_premium = self._net_premium(pos["legs"], exit_prices)
+        res          = self._result(symbol, pos, exit_prices)
         logger.info("PAPER TRADE CLOSE: %s %s | exit_prem=%.2f | net_pnl=₹%.0f | reason=%s",
                     symbol, pos["strategy"], exit_premium, res["net_pnl_rs"], reason)
         with get_conn(self.db_path) as conn:
@@ -302,8 +302,7 @@ class PaperTrader:
                  res["net_pnl_rs"], reason, pos["trade_id"]),
             )
 
-        # ── NEW LINES: Telegram Exit Alert ───────────────────────────
-        # ← ADDED FROM HERE (after DB update)
+        # ── Telegram Exit Alert ────────────────────────────────────────
         try:
             inst      = self.cfg["instruments"][symbol]
             lot_size  = inst.get("lot_size", 65)
@@ -321,8 +320,6 @@ class PaperTrader:
             )
         except Exception as e:
             logger.warning("Telegram exit alert failed: %s", e)
-        # ← ADDED UNTIL HERE
-
         return res
 
     def _fetch_leg_ltps(self, symbol: str, legs: list[dict], expiry: str) -> list[float]:
@@ -346,13 +343,65 @@ class PaperTrader:
             prices.append(ltp)
         return prices
 
+    # ── Mark to market: SL/Target exit + ₹1,000 profit alert ─────────
     def _mark_to_market(self, now: datetime) -> None:
-        for symbol, pos in self._open_positions.items():
+        for symbol in list(self._open_positions.keys()):
+            pos = self._open_positions.get(symbol)
+            if not pos:
+                continue
             try:
                 prices = self._fetch_leg_ltps(symbol, pos["legs"], pos["expiry"])
                 res    = self._result(symbol, pos, prices)
-                logger.info("MTM %s %s: unrealised P&L = ₹%.0f (after costs)",
-                            symbol, pos["strategy"], res["net_pnl_rs"])
+                net_pnl = res["net_pnl_rs"]
+
+                logger.info("MTM %s %s: unrealised net P&L = ₹%.0f (after costs)",
+                            symbol, pos["strategy"], net_pnl)
+
+                # ── ₹1,000+ Profit Alert (fires ONCE per trade) ───────
+                # ← NEW BLOCK START
+                if (
+                    net_pnl >= MTM_ALERT_RS
+                    and not pos.get("mtm_alert_1000_sent", False)
+                ):
+                    try:
+                        inst        = self.cfg["instruments"][symbol]
+                        lot_size    = inst.get("lot_size", 65)
+                        leg0        = pos["legs"][0]
+                        send_mtm_alert(
+                            symbol      = symbol,
+                            strike      = leg0["strike"],
+                            option_type = leg0["option_type"],
+                            entry_price = leg0["ltp"],
+                            current_ltp = prices[0],
+                            lot_size    = lot_size,
+                            net_pnl_rs  = round(net_pnl, 2),
+                            charges     = round(res["charges_rs"], 2),
+                            expiry      = pos.get("expiry", ""),
+                        )
+                        # Mark flag so this alert never fires again for this trade
+                        self._open_positions[symbol]["mtm_alert_1000_sent"] = True
+                        logger.info("%s: ₹1,000+ profit alert sent.", symbol)
+                    except Exception as e:
+                        logger.warning("Telegram MTM alert failed: %s", e)
+                # ← NEW BLOCK END
+
+                # ── SL / Target exit (single-leg BUY only) ────────────
+                if len(pos["legs"]) == 1:
+                    entry_price  = pos["legs"][0]["ltp"]
+                    current_ltp  = prices[0]
+                    sl_price     = round(entry_price * (1 - SL_PCT), 2)
+                    target_price = round(entry_price * (1 + TARGET_PCT), 2)
+
+                    if current_ltp <= sl_price:
+                        logger.info("%s: SL HIT — LTP %.2f ≤ SL %.2f — closing.",
+                                    symbol, current_ltp, sl_price)
+                        self._close_position(symbol, now, reason="SL_HIT")
+
+                    elif current_ltp >= target_price:
+                        logger.info("%s: TARGET HIT — LTP %.2f ≥ Target %.2f — closing.",
+                                    symbol, current_ltp, target_price)
+                        self._close_position(symbol, now, reason="TARGET_HIT")
+
             except Exception as e:
                 logger.debug("MTM failed for %s: %s", symbol, e)
 
@@ -362,7 +411,7 @@ def main():
     setup_logging("paper_trader")
     parser = argparse.ArgumentParser(description="Kronos Options Paper Trader")
     parser.add_argument("--symbols", nargs="+", default=["NIFTY", "BANKNIFTY", "SENSEX"])
-    args = parser.parse_args()
+    args    = parser.parse_args()
     broker  = get_broker()
     enabled = [s for s in args.symbols
                if load_config()["instruments"].get(s, {}).get("enabled", False)]

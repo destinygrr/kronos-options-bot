@@ -3,7 +3,7 @@ import os
 from datetime import datetime
 from dotenv import load_dotenv
 
-load_dotenv()   # ← THIS is the critical fix — loads .env before reading vars
+load_dotenv()
 
 def send_message(text):
     token   = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -23,9 +23,9 @@ def send_message(text):
         print(f"[Telegram] Failed to send message: {e}")
 
 def send_entry_alert(symbol, strike, option_type, entry_price, lot_size, signal, sl, target, capital_used, expiry):
-    now             = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
-    points_to_sl    = round(entry_price - sl, 2)
-    points_to_target= round(target - entry_price, 2)
+    now              = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+    points_to_sl     = round(entry_price - sl, 2)
+    points_to_target = round(target - entry_price, 2)
     text = (
         f"🟢 <b>TRADE ENTERED — KRONOS BOT</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -44,10 +44,10 @@ def send_entry_alert(symbol, strike, option_type, entry_price, lot_size, signal,
     send_message(text)
 
 def send_exit_alert(symbol, strike, option_type, entry_price, exit_price, lot_size, exit_reason, charges, expiry):
-    now      = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
-    points   = round(exit_price - entry_price, 2)
-    gross_pnl= round(points * lot_size, 2)
-    net_pnl  = round(gross_pnl - charges, 2)
+    now       = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+    points    = round(exit_price - entry_price, 2)
+    gross_pnl = round(points * lot_size, 2)
+    net_pnl   = round(gross_pnl - charges, 2)
     if exit_reason == "TARGET_HIT":
         reason_str = "✅ TARGET HIT"
         emoji      = "🟢"
@@ -76,20 +76,46 @@ def send_exit_alert(symbol, strike, option_type, entry_price, exit_price, lot_si
     )
     send_message(text)
 
+# ── NEW FUNCTION: ₹1,000+ Unrealised P&L Alert ────────────────────────
+def send_mtm_alert(symbol, strike, option_type, entry_price, current_ltp, lot_size, net_pnl_rs, charges, expiry):
+    now         = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+    points      = round(current_ltp - entry_price, 2)
+    gross_pnl   = round(points * lot_size, 2)
+    sign        = "+" if points >= 0 else ""
+    text = (
+        f"💰 <b>PROFIT ALERT — KRONOS BOT</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📌 Symbol        : {symbol} {strike} {option_type}\n"
+        f"📅 Time          : {now}\n"
+        f"📦 Expiry        : {expiry}\n"
+        f"─────────────────────────\n"
+        f"💰 Entry Price   : ₹{entry_price}\n"
+        f"📈 Current LTP   : ₹{current_ltp}\n"
+        f"📍 Points Gained : {sign}{points} pts\n"
+        f"💹 Gross P&L     : {sign}₹{gross_pnl}\n"
+        f"💸 Charges       : -₹{charges}\n"
+        f"✅ Net P&L       : +₹{net_pnl_rs}\n"
+        f"─────────────────────────\n"
+        f"🚨 Trade is still OPEN — Not exiting\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ PAPER TRADE — No real money"
+    )
+    send_message(text)
+
 def send_eod_summary(trades: list):
-    today    = datetime.now().strftime("%d-%b-%Y")
-    total    = len(trades)
-    winners  = [t for t in trades if t["net_pnl"] >= 0]
-    losers   = [t for t in trades if t["net_pnl"] < 0]
-    win_rate = round((len(winners) / total * 100), 1) if total > 0 else 0
-    gross_pnl      = round(sum(t["gross_pnl"] for t in trades), 2)
-    total_charges  = round(sum(t["charges"]   for t in trades), 2)
-    net_pnl        = round(sum(t["net_pnl"]   for t in trades), 2)
-    total_points   = round(sum(t["points"]    for t in trades), 2)
-    best  = max(trades, key=lambda t: t["net_pnl"]) if trades else None
-    worst = min(trades, key=lambda t: t["net_pnl"]) if trades else None
-    sign     = "+" if net_pnl      >= 0 else ""
-    pts_sign = "+" if total_points >= 0 else ""
+    today         = datetime.now().strftime("%d-%b-%Y")
+    total         = len(trades)
+    winners       = [t for t in trades if t["net_pnl"] >= 0]
+    losers        = [t for t in trades if t["net_pnl"] < 0]
+    win_rate      = round((len(winners) / total * 100), 1) if total > 0 else 0
+    gross_pnl     = round(sum(t["gross_pnl"] for t in trades), 2)
+    total_charges = round(sum(t["charges"]   for t in trades), 2)
+    net_pnl       = round(sum(t["net_pnl"]   for t in trades), 2)
+    total_points  = round(sum(t["points"]    for t in trades), 2)
+    best          = max(trades, key=lambda t: t["net_pnl"]) if trades else None
+    worst         = min(trades, key=lambda t: t["net_pnl"]) if trades else None
+    sign          = "+" if net_pnl      >= 0 else ""
+    pts_sign      = "+" if total_points >= 0 else ""
     text = (
         f"📊 <b>EOD SUMMARY — KRONOS BOT</b>\n"
         f"📅 Date: {today}\n"

@@ -28,7 +28,7 @@ from src.signal_engine import SignalEngine
 from src.options_mapper import OptionsMapper
 from src.utils import get_broker, load_config, now_ist, is_market_open, is_event_day
 from src.db import init_db, get_conn
-from src.telegram_alerts import (          # ← UPDATED: added send_mtm_alert
+from src.telegram_alerts import (
     send_entry_alert,
     send_exit_alert,
     send_eod_summary,
@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 LOOP_INTERVAL_S  = 60      # Check every 60 seconds
 SL_PCT           = 0.20    # Exit if LTP drops 20% below entry
 TARGET_PCT       = 0.40    # Exit if LTP rises 40% above entry
-MTM_ALERT_RS     = 1000.0  # ← NEW: Fire Telegram alert when net P&L crosses ₹1,000
+MTM_ALERT_RS     = 1000.0  # Fire Telegram alert when net P&L crosses ₹1,000
 
 def notify(title: str, message: str) -> None:
     try:
@@ -85,6 +85,16 @@ class PaperTrader:
             ).rowcount
         if n:
             logger.warning("Marked %d OPEN paper trade(s) from a previous run as ABANDONED.", n)
+
+    # ── CHANGE 2: New helper — fetch Nifty spot price ─────────────────
+    def _get_spot_price(self, symbol: str) -> float:
+        """Fetch current index spot price. Returns 0.0 if unavailable."""
+        try:
+            inst_key = self.cfg["instruments"][symbol]["upstox_key"]
+            ltp = self.broker.get_ltp(inst_key)
+            return float(ltp) if ltp else 0.0
+        except Exception:
+            return 0.0
 
     # ── Main loop ──────────────────────────────────────────────────────
     def run(self) -> None:
@@ -204,7 +214,10 @@ class PaperTrader:
             "entry_premium":          entry_premium,
             "signal":                 signal["signal"],
             "confidence":             signal["confidence"],
-            "mtm_alert_1000_sent":    False,   # ← NEW FLAG: ensures alert fires only once
+            "mtm_alert_1000_sent":    False,
+            # ── CHANGE 1: Trailing SL flags ───────────────────────────
+            "trailing_sl_activated":  False,   # becomes True when ₹1,000 hit
+            "trailing_sl_price":      None,    # set to entry_price when activated
         }
         msg = (f"{rec['strategy']} | confidence={signal['confidence']:.2f} | "
                f"max_loss=₹{rec.get('max_loss_rs', 0):.0f}")
@@ -214,13 +227,14 @@ class PaperTrader:
 
         # ── Telegram Entry Alert ───────────────────────────────────────
         try:
-            inst      = self.cfg["instruments"][symbol]
-            lot_size  = inst.get("lot_size", 65)
-            leg0      = legs[0]
-            ep        = leg0["ltp"]
-            sl        = round(ep * (1 - SL_PCT), 2)
-            target    = round(ep * (1 + TARGET_PCT), 2)
-            capital   = round(ep * lot_size, 2)
+            inst        = self.cfg["instruments"][symbol]
+            lot_size    = inst.get("lot_size", 65)
+            leg0        = legs[0]
+            ep          = leg0["ltp"]
+            sl          = round(ep * (1 - SL_PCT), 2)
+            target      = round(ep * (1 + TARGET_PCT), 2)
+            capital     = round(ep * lot_size, 2)
+            spot_price  = self._get_spot_price(symbol)             # ← CHANGE 2
             send_entry_alert(
                 symbol       = symbol,
                 strike       = leg0["strike"],
@@ -232,6 +246,7 @@ class PaperTrader:
                 target       = target,
                 capital_used = capital,
                 expiry       = rec.get("expiry", ""),
+                spot_price   = spot_price,                         # ← CHANGE 2
             )
         except Exception as e:
             logger.warning("Telegram entry alert failed: %s", e)
@@ -304,9 +319,10 @@ class PaperTrader:
 
         # ── Telegram Exit Alert ────────────────────────────────────────
         try:
-            inst      = self.cfg["instruments"][symbol]
-            lot_size  = inst.get("lot_size", 65)
-            leg0      = pos["legs"][0]
+            inst        = self.cfg["instruments"][symbol]
+            lot_size    = inst.get("lot_size", 65)
+            leg0        = pos["legs"][0]
+            spot_price  = self._get_spot_price(symbol)             # ← CHANGE 2
             send_exit_alert(
                 symbol      = symbol,
                 strike      = leg0["strike"],
@@ -317,6 +333,7 @@ class PaperTrader:
                 exit_reason = reason,
                 charges     = round(res["charges_rs"], 2),
                 expiry      = pos.get("expiry", ""),
+                spot_price  = spot_price,                          # ← CHANGE 2
             )
         except Exception as e:
             logger.warning("Telegram exit alert failed: %s", e)
@@ -350,23 +367,23 @@ class PaperTrader:
             if not pos:
                 continue
             try:
-                prices = self._fetch_leg_ltps(symbol, pos["legs"], pos["expiry"])
-                res    = self._result(symbol, pos, prices)
+                prices  = self._fetch_leg_ltps(symbol, pos["legs"], pos["expiry"])
+                res     = self._result(symbol, pos, prices)
                 net_pnl = res["net_pnl_rs"]
 
                 logger.info("MTM %s %s: unrealised net P&L = ₹%.0f (after costs)",
                             symbol, pos["strategy"], net_pnl)
 
-                # ── ₹1,000+ Profit Alert (fires ONCE per trade) ───────
-                # ← NEW BLOCK START
+                # ── ₹1,000+ Profit Alert + Trailing SL activation ─────
                 if (
                     net_pnl >= MTM_ALERT_RS
                     and not pos.get("mtm_alert_1000_sent", False)
                 ):
                     try:
-                        inst        = self.cfg["instruments"][symbol]
-                        lot_size    = inst.get("lot_size", 65)
-                        leg0        = pos["legs"][0]
+                        inst       = self.cfg["instruments"][symbol]
+                        lot_size   = inst.get("lot_size", 65)
+                        leg0       = pos["legs"][0]
+                        spot_price = self._get_spot_price(symbol)  # ← CHANGE 2
                         send_mtm_alert(
                             symbol      = symbol,
                             strike      = leg0["strike"],
@@ -377,25 +394,39 @@ class PaperTrader:
                             net_pnl_rs  = round(net_pnl, 2),
                             charges     = round(res["charges_rs"], 2),
                             expiry      = pos.get("expiry", ""),
+                            spot_price  = spot_price,              # ← CHANGE 2
                         )
-                        # Mark flag so this alert never fires again for this trade
                         self._open_positions[symbol]["mtm_alert_1000_sent"] = True
-                        logger.info("%s: ₹1,000+ profit alert sent.", symbol)
+
+                        # ── CHANGE 1: Activate trailing SL at entry price
+                        entry_price = pos["legs"][0]["ltp"]
+                        self._open_positions[symbol]["trailing_sl_activated"] = True
+                        self._open_positions[symbol]["trailing_sl_price"]     = entry_price
+                        logger.info(
+                            "%s: ₹1,000+ hit — trailing SL activated at entry ₹%.2f",
+                            symbol, entry_price
+                        )
                     except Exception as e:
                         logger.warning("Telegram MTM alert failed: %s", e)
-                # ← NEW BLOCK END
 
                 # ── SL / Target exit (single-leg BUY only) ────────────
                 if len(pos["legs"]) == 1:
                     entry_price  = pos["legs"][0]["ltp"]
                     current_ltp  = prices[0]
-                    sl_price     = round(entry_price * (1 - SL_PCT), 2)
                     target_price = round(entry_price * (1 + TARGET_PCT), 2)
 
+                    # ── CHANGE 1: Use trailing SL if activated, else fixed SL
+                    if pos.get("trailing_sl_activated", False):
+                        sl_price   = pos["trailing_sl_price"]      # locked at entry price
+                        sl_reason  = "TRAILING_SL_HIT"
+                    else:
+                        sl_price   = round(entry_price * (1 - SL_PCT), 2)
+                        sl_reason  = "SL_HIT"
+
                     if current_ltp <= sl_price:
-                        logger.info("%s: SL HIT — LTP %.2f ≤ SL %.2f — closing.",
-                                    symbol, current_ltp, sl_price)
-                        self._close_position(symbol, now, reason="SL_HIT")
+                        logger.info("%s: %s — LTP %.2f ≤ SL %.2f — closing.",
+                                    symbol, sl_reason, current_ltp, sl_price)
+                        self._close_position(symbol, now, reason=sl_reason)
 
                     elif current_ltp >= target_price:
                         logger.info("%s: TARGET HIT — LTP %.2f ≥ Target %.2f — closing.",

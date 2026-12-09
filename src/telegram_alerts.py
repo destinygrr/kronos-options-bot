@@ -1,9 +1,16 @@
 import requests
 import os
 from datetime import datetime
+import pytz                                        # ← CHANGE 1: Added for IST
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# ← CHANGE 1: IST timezone helper — fixes UTC showing in GitHub Actions
+IST_TZ = pytz.timezone('Asia/Kolkata')
+
+def _now_ist():
+    return datetime.now(IST_TZ).strftime("%d-%b-%Y | %I:%M %p IST")
 
 def send_message(text):
     token   = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -22,10 +29,12 @@ def send_message(text):
     except Exception as e:
         print(f"[Telegram] Failed to send message: {e}")
 
-def send_entry_alert(symbol, strike, option_type, entry_price, lot_size, signal, sl, target, capital_used, expiry):
-    now              = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+# ← CHANGE 2: Added spot_price=0.0 parameter
+def send_entry_alert(symbol, strike, option_type, entry_price, lot_size, signal, sl, target, capital_used, expiry, spot_price=0.0):
+    now              = _now_ist()                  # ← CHANGE 1: was datetime.now().strftime(...)
     points_to_sl     = round(entry_price - sl, 2)
     points_to_target = round(target - entry_price, 2)
+    spot_str         = f"₹{spot_price:,.2f}" if spot_price > 0 else "N/A"  # ← CHANGE 2
     text = (
         f"🟢 <b>TRADE ENTERED — KRONOS BOT</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -33,6 +42,7 @@ def send_entry_alert(symbol, strike, option_type, entry_price, lot_size, signal,
         f"📅 Date/Time     : {now}\n"
         f"📊 Signal        : {signal}\n"
         f"📦 Expiry        : {expiry}\n"
+        f"🏦 Nifty Spot    : {spot_str}\n"           # ← CHANGE 2: spot price line added
         f"💰 Entry Price   : ₹{entry_price}\n"
         f"📦 Lot Size      : {lot_size} qty\n"
         f"💵 Capital Used  : ₹{capital_used}\n"
@@ -43,17 +53,22 @@ def send_entry_alert(symbol, strike, option_type, entry_price, lot_size, signal,
     )
     send_message(text)
 
-def send_exit_alert(symbol, strike, option_type, entry_price, exit_price, lot_size, exit_reason, charges, expiry):
-    now       = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+# ← CHANGE 2: Added spot_price=0.0 parameter
+def send_exit_alert(symbol, strike, option_type, entry_price, exit_price, lot_size, exit_reason, charges, expiry, spot_price=0.0):
+    now       = _now_ist()                         # ← CHANGE 1: was datetime.now().strftime(...)
     points    = round(exit_price - entry_price, 2)
     gross_pnl = round(points * lot_size, 2)
     net_pnl   = round(gross_pnl - charges, 2)
+    spot_str  = f"₹{spot_price:,.2f}" if spot_price > 0 else "N/A"  # ← CHANGE 2
     if exit_reason == "TARGET_HIT":
         reason_str = "✅ TARGET HIT"
         emoji      = "🟢"
     elif exit_reason == "SL_HIT":
         reason_str = "❌ STOP LOSS HIT"
         emoji      = "🔴"
+    elif exit_reason == "TRAILING_SL_HIT":         # ← CHANGE 3: new trailing SL reason
+        reason_str = "🔒 TRAILING SL HIT (₹1,000 locked)"
+        emoji      = "🟠"
     else:
         reason_str = "⏰ 15:15 SQUARE-OFF"
         emoji      = "🟡"
@@ -65,6 +80,7 @@ def send_exit_alert(symbol, strike, option_type, entry_price, exit_price, lot_si
         f"📅 Exit Time     : {now}\n"
         f"📦 Expiry        : {expiry}\n"
         f"📊 Exit Reason   : {reason_str}\n"
+        f"🏦 Nifty Spot    : {spot_str}\n"           # ← CHANGE 2: spot price line added
         f"💰 Entry Price   : ₹{entry_price}\n"
         f"💰 Exit Price    : ₹{exit_price}\n"
         f"📍 Points        : {sign}{points} pts\n"
@@ -76,11 +92,12 @@ def send_exit_alert(symbol, strike, option_type, entry_price, exit_price, lot_si
     )
     send_message(text)
 
-# ── NEW FUNCTION: ₹1,000+ Unrealised P&L Alert ────────────────────────
-def send_mtm_alert(symbol, strike, option_type, entry_price, current_ltp, lot_size, net_pnl_rs, charges, expiry):
-    now         = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+# ← CHANGE 2: Added spot_price=0.0 parameter
+def send_mtm_alert(symbol, strike, option_type, entry_price, current_ltp, lot_size, net_pnl_rs, charges, expiry, spot_price=0.0):
+    now         = _now_ist()                       # ← CHANGE 1: was datetime.now().strftime(...)
     points      = round(current_ltp - entry_price, 2)
     gross_pnl   = round(points * lot_size, 2)
+    spot_str    = f"₹{spot_price:,.2f}" if spot_price > 0 else "N/A"  # ← CHANGE 2
     sign        = "+" if points >= 0 else ""
     text = (
         f"💰 <b>PROFIT ALERT — KRONOS BOT</b>\n"
@@ -88,6 +105,7 @@ def send_mtm_alert(symbol, strike, option_type, entry_price, current_ltp, lot_si
         f"📌 Symbol        : {symbol} {strike} {option_type}\n"
         f"📅 Time          : {now}\n"
         f"📦 Expiry        : {expiry}\n"
+        f"🏦 Nifty Spot    : {spot_str}\n"           # ← CHANGE 2: spot price line added
         f"─────────────────────────\n"
         f"💰 Entry Price   : ₹{entry_price}\n"
         f"📈 Current LTP   : ₹{current_ltp}\n"
@@ -96,14 +114,14 @@ def send_mtm_alert(symbol, strike, option_type, entry_price, current_ltp, lot_si
         f"💸 Charges       : -₹{charges}\n"
         f"✅ Net P&L       : +₹{net_pnl_rs}\n"
         f"─────────────────────────\n"
-        f"🚨 Trade is still OPEN — Not exiting\n"
+        f"🔒 SL now locked at entry — Trade still OPEN\n"  # ← CHANGE 3: updated text
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"⚠️ PAPER TRADE — No real money"
     )
     send_message(text)
 
 def send_eod_summary(trades: list):
-    today         = datetime.now().strftime("%d-%b-%Y")
+    today         = datetime.now(IST_TZ).strftime("%d-%b-%Y")  # ← CHANGE 1: IST fix
     total         = len(trades)
     winners       = [t for t in trades if t["net_pnl"] >= 0]
     losers        = [t for t in trades if t["net_pnl"] < 0]
@@ -142,14 +160,14 @@ def send_eod_summary(trades: list):
     send_message(text)
 
 def send_test_alert():
-    now  = datetime.now().strftime("%d-%b-%Y | %I:%M %p IST")
+    now  = _now_ist()                              # ← CHANGE 1: was datetime.now().strftime(...)
     text = (
         f"✅ <b>KRONOS BOT — TEST ALERT</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"📅 Time          : {now}\n"
         f"🔗 Connection    : SUCCESSFUL\n"
         f"📱 Telegram      : WORKING ✅\n"
-        f"🤖 Bot           : READY FOR MONDAY\n"
+        f"🤖 Bot           : READY\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"⚠️ PAPER TRADE — No real money"
     )

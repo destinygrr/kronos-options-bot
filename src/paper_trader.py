@@ -95,8 +95,8 @@ class PaperTrader:
             inst_key = _INDEX_KEYS.get(symbol)
             if not inst_key:
                 return 0.0
-            ltp = self.broker.get_ltp(inst_key)
-            return float(ltp) if ltp else 0.0
+            quote = self.broker.get_live_quote(inst_key)
+            return float(quote["ltp"]) if quote.get("ltp") else 0.0
         except Exception:
             return 0.0
     # ── VWAP helpers ───────────────────────────────────────────────────

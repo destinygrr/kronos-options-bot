@@ -1,10 +1,8 @@
 """
 Upstox broker implementation (v2 REST, v3 for candles).
-
 API reference: https://upstox.com/developer/api-documentation/
 All endpoints require Bearer token in Authorization header.
 Token is valid for one trading day — refresh daily via login flow.
-
 Key instrument key formats:
   NSE index:  "NSE_INDEX|Nifty 50"
   BSE index:  "BSE_INDEX|SENSEX"
@@ -17,17 +15,12 @@ import time
 import urllib.parse
 import logging
 from typing import Optional
-
 import requests
 import pandas as pd
-
 from .base import BrokerInterface
-
 logger = logging.getLogger(__name__)
-
 BASE_URL = "https://api.upstox.com/v2"
 BASE_V3  = "https://api.upstox.com/v3"
-
 # v2 interval name -> v3 (unit, interval). The v2 candle endpoint is deprecated
 # and only serves one month of 1-minute history; v3 goes back to Jan 2022.
 _V3_INTERVALS = {
@@ -38,18 +31,13 @@ _V3_INTERVALS = {
     "week":     ("weeks", 1),
     "month":    ("months", 1),
 }
-
 _CANDLE_COLS = ["timestamp", "open", "high", "low", "close", "volume", "oi"]
-
-
 class UpstoxBroker(BrokerInterface):
     """
     Upstox REST API implementation.
-
     Usage:
         broker = UpstoxBroker(access_token=os.getenv("UPSTOX_ACCESS_TOKEN"))
     """
-
     def __init__(
         self,
         access_token: str,
@@ -66,18 +54,14 @@ class UpstoxBroker(BrokerInterface):
         self._contracts_cache: dict[tuple, list] = {}
         self._expired_contracts_cache: dict[tuple, list] = {}
         self._expired_expiries_cache: dict[str, list] = {}
-
     # ── Internal helpers ───────────────────────────────────────────────
-
     def _headers(self) -> dict:
         return {
             "Authorization": f"Bearer {self.access_token}",
             "Accept": "application/json",
         }
-
     def _get(self, url: str) -> dict:
         """GET with retry and rate-limit delay. Returns parsed JSON, or {} on failure.
-
         Retries only what can succeed on retry (network errors, 429, 5xx).
         A 401/403/404 is final: retrying an expired token just burns quota.
         """
@@ -100,11 +84,9 @@ class UpstoxBroker(BrokerInterface):
             time.sleep(1.0 * (attempt + 1))
         logger.error("All retries exhausted for %s", url)
         return {}
-
     @staticmethod
     def _encode(instrument_key: str) -> str:
         return urllib.parse.quote(instrument_key, safe="")
-
     @staticmethod
     def _candles_to_df(candles: list) -> pd.DataFrame:
         if not candles:
@@ -113,9 +95,7 @@ class UpstoxBroker(BrokerInterface):
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.tz_convert("Asia/Kolkata")
         df.set_index("timestamp", inplace=True)
         return df.sort_index()
-
     # ── Market data ────────────────────────────────────────────────────
-
     def get_historical_candles(
         self,
         instrument_key: str,
@@ -138,16 +118,13 @@ class UpstoxBroker(BrokerInterface):
         if not candles:
             logger.debug("No candles for %s %s %s→%s", instrument_key, interval, from_date, to_date)
         return self._candles_to_df(candles)
-
     def get_intraday_candles(self, instrument_key: str, interval: str = "1minute") -> pd.DataFrame:
         """Today's candles so far (the historical endpoint never returns today)."""
         unit, n = _V3_INTERVALS[interval]
         encoded = self._encode(instrument_key)
         data = self._get(f"{BASE_V3}/historical-candle/intraday/{encoded}/{unit}/{n}")
         return self._candles_to_df(data.get("data", {}).get("candles", []))
-
     # ── Live (unexpired) option contracts ──────────────────────────────
-
     def get_option_contracts(self, instrument_key: str, expiry: Optional[str] = None) -> list[dict]:
         """All listed option contracts for an underlying (optionally one expiry)."""
         key = (instrument_key, expiry)
@@ -157,11 +134,9 @@ class UpstoxBroker(BrokerInterface):
                 url += f"&expiry_date={expiry}"
             self._contracts_cache[key] = self._get(url).get("data", []) or []
         return self._contracts_cache[key]
-
     def get_expiries(self, instrument_key: str) -> list[str]:
         """Current and future expiry dates, 'YYYY-MM-DD', ascending."""
         return sorted({c["expiry"] for c in self.get_option_contracts(instrument_key) if c.get("expiry")})
-
     def get_option_contract(
         self, instrument_key: str, expiry: str, strike: int, option_type: str,
     ) -> Optional[dict]:
@@ -170,9 +145,7 @@ class UpstoxBroker(BrokerInterface):
             if float(c.get("strike_price", -1)) == float(strike) and c.get("instrument_type") == option_type:
                 return c
         return None
-
     # ── Expired contracts (backtesting) ────────────────────────────────
-
     def get_expired_expiries(self, instrument_key: str) -> list[str]:
         """Return list of past expiry dates as 'YYYY-MM-DD' strings, sorted ascending."""
         if instrument_key not in self._expired_expiries_cache:
@@ -180,7 +153,6 @@ class UpstoxBroker(BrokerInterface):
             data = self._get(f"{BASE_URL}/expired-instruments/expiries?instrument_key={encoded}")
             self._expired_expiries_cache[instrument_key] = sorted(data.get("data", []) or [])
         return self._expired_expiries_cache[instrument_key]
-
     def get_expired_option_contract(
         self, instrument_key: str, expiry: str, strike: int, option_type: str,
     ) -> Optional[dict]:
@@ -198,7 +170,6 @@ class UpstoxBroker(BrokerInterface):
             if sp == float(strike) and itype == option_type:
                 return contract
         return None
-
     def get_expired_option_key(
         self,
         instrument_key: str,
@@ -214,7 +185,6 @@ class UpstoxBroker(BrokerInterface):
         if c is None:
             return None
         return c.get("instrument_key") or c.get("instrumentKey")
-
     def get_expired_option_candles(
         self,
         expired_option_key: str,
@@ -232,7 +202,6 @@ class UpstoxBroker(BrokerInterface):
         )
         data = self._get(url)
         return data.get("data", {}).get("candles", [])
-
     def get_option_chain(self, instrument_key: str, expiry: str) -> pd.DataFrame:
         """
         Fetch live option chain for given expiry.
@@ -258,7 +227,6 @@ class UpstoxBroker(BrokerInterface):
                 "PE_key": pe.get("instrument_key"),
             })
         return pd.DataFrame(rows)
-
     def get_live_quote(self, instrument_key: str) -> dict:
         """Fetch latest LTP and OHLCV for an instrument."""
         encoded = self._encode(instrument_key)
@@ -276,9 +244,7 @@ class UpstoxBroker(BrokerInterface):
                 "volume": val.get("volume"),
             }
         return {}
-
     # ── Order management ───────────────────────────────────────────────
-
     def place_order(
         self,
         instrument_key: str,
@@ -320,11 +286,37 @@ class UpstoxBroker(BrokerInterface):
                 raise RuntimeError(f"Order accepted without an order_id: {r.text[:300]}")
             return oid
         raise RuntimeError(f"Order placement failed: {r.status_code} {r.text[:300]}")
-
     def get_positions(self) -> pd.DataFrame:
         data = self._get(f"{BASE_URL}/portfolio/short-term-positions")
         return pd.DataFrame(data.get("data", []))
-
     def get_order_status(self, order_id: str) -> dict:
         data = self._get(f"{BASE_URL}/order/details?order_id={urllib.parse.quote(order_id)}")
         return data.get("data", {})
+
+    # ── Futures lookup ─────────────────────────────────────────────────
+    def get_nifty_futures_key(self) -> str:
+        """
+        Fetch the nearest-expiry Nifty Futures instrument key from Upstox.
+        Called once at bot startup — result is cached by the caller.
+        Automatically picks the front-month contract so rollover needs
+        no manual intervention.
+        """
+        url = (
+            f"{BASE_URL}/instruments/search"
+            f"?query=NIFTY&exchanges=NSE&segments=FO"
+            f"&instrument_types=FUT&expiry=current_month&records=5"
+        )
+        data = self._get(url)
+        contracts = data.get("data", [])
+        nifty_futs = [
+            c for c in contracts
+            if c.get("instrument_type") == "FUT"
+            and "NIFTY" in c.get("trading_symbol", "").upper()
+            and "BANK" not in c.get("trading_symbol", "").upper()
+        ]
+        if not nifty_futs:
+            raise RuntimeError("Could not find Nifty Futures contract from Upstox.")
+        nifty_futs.sort(key=lambda x: x.get("expiry", ""))
+        key = nifty_futs[0]["instrument_key"]
+        logger.info("Nifty Futures key resolved: %s", key)
+        return key

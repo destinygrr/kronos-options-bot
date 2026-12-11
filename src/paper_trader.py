@@ -72,6 +72,8 @@ class PaperTrader:
         self.no_trade_until = dtime(9, 15 + tc.get("no_trade_open_mins", 5))
         self._open_positions: dict[str, dict] = {}
         self._expiry_cache:   dict[str, tuple] = {}
+        # ── VWAP: cache for Nifty Futures instrument key ───────────────
+        self._nifty_futures_key: str | None = None
         self._abandon_stale_rows()
     def _abandon_stale_rows(self) -> None:
         with get_conn(self.db_path) as conn:
@@ -97,6 +99,101 @@ class PaperTrader:
             return float(ltp) if ltp else 0.0
         except Exception:
             return 0.0
+    # ── VWAP helpers ───────────────────────────────────────────────────
+    def _get_nifty_futures_key_cached(self) -> str:
+        """Fetch Nifty Futures instrument key once per session and cache it.
+        Auto-refreshes on next bot restart after monthly rollover."""
+        if self._nifty_futures_key is None:
+            self._nifty_futures_key = self.broker.get_nifty_futures_key()
+        return self._nifty_futures_key
+
+    def _calculate_vwap(self, df: pd.DataFrame) -> float:
+        """Anchor VWAP from 9:15 AM today using the given DataFrame.
+        df must have IST tz-aware DatetimeIndex and columns: high, low, close, volume.
+        Raises ValueError if no volume data is available."""
+        today = df.index[-1].date()
+        today_df = df[df.index.date == today].copy()
+        if today_df.empty or today_df["volume"].sum() == 0:
+            raise ValueError("No volume data available for VWAP calculation.")
+        tp = (today_df["high"] + today_df["low"] + today_df["close"]) / 3
+        return float((tp * today_df["volume"]).sum() / today_df["volume"].sum())
+
+    def _vwap_layers_pass(self, symbol: str, signal: dict, forecast: dict) -> bool:
+        """Two-layer VWAP filter using Nifty Futures bars (index has zero volume).
+        Layer 1 — Kronos sample path endpoints vs Futures VWAP:
+            CE: at least 65% of 20 endpoints must be above VWAP.
+            PE: at most 35% of 20 endpoints must be above VWAP.
+        Layer 2 — Last closed 5-min and 15-min futures candle vs VWAP:
+            CE: both candles must close above VWAP.
+            PE: both candles must close below VWAP.
+        Returns True (allow trade) on any data error so bot never hard-stops."""
+        option_type = "CE" if signal["signal"] in ("BULLISH", "STRONG_BULLISH") else "PE"
+        try:
+            futures_key = self._get_nifty_futures_key_cached()
+
+            # Fetch Nifty Futures 1-min bars — used for VWAP + candle closes
+            fut_1m = self.broker.get_intraday_candles(futures_key, "1minute")
+            if fut_1m.empty or fut_1m["volume"].sum() == 0:
+                logger.warning("%s: VWAP filter: no futures bars — allowing trade.", symbol)
+                return True
+
+            vwap = self._calculate_vwap(fut_1m)
+
+            # ── Layer 1: Kronos endpoints vs VWAP ─────────────────────
+            endpoints       = forecast["sample_paths"][:, -1]
+            prob_above_vwap = float((endpoints > vwap).mean())
+            if option_type == "CE":
+                layer1_pass = prob_above_vwap >= 0.65
+            else:
+                layer1_pass = prob_above_vwap <= 0.35
+            logger.info(
+                "%s: VWAP Layer 1: vwap=%.2f prob_above=%.2f option=%s pass=%s",
+                symbol, vwap, prob_above_vwap, option_type, layer1_pass,
+            )
+            if not layer1_pass:
+                return False
+
+            # ── Layer 2: last closed 5-min and 15-min candle vs VWAP ──
+            # Resample 1-min futures to 5-min and 15-min using pandas
+            def _resample(df: pd.DataFrame, rule: str) -> pd.DataFrame:
+                return (
+                    df.resample(rule, closed="left", label="left")
+                    .agg({"open": "first", "high": "max",
+                          "low": "min", "close": "last", "volume": "sum"})
+                    .dropna(subset=["close"])
+                )
+
+            fut_5m  = _resample(fut_1m, "5min")
+            fut_15m = _resample(fut_1m, "15min")
+
+            if len(fut_5m) < 2 or len(fut_15m) < 2:
+                logger.warning(
+                    "%s: VWAP Layer 2: not enough resampled bars — allowing trade.", symbol
+                )
+                return True
+
+            # iloc[-2] = last fully CLOSED candle (iloc[-1] is still forming)
+            last_5m_close  = float(fut_5m["close"].iloc[-2])
+            last_15m_close = float(fut_15m["close"].iloc[-2])
+
+            if option_type == "CE":
+                layer2_pass = (last_5m_close > vwap) and (last_15m_close > vwap)
+            else:
+                layer2_pass = (last_5m_close < vwap) and (last_15m_close < vwap)
+
+            logger.info(
+                "%s: VWAP Layer 2: 5m_close=%.2f 15m_close=%.2f vwap=%.2f pass=%s",
+                symbol, last_5m_close, last_15m_close, vwap, layer2_pass,
+            )
+            if not layer2_pass:
+                return False
+
+            return True
+
+        except Exception as e:
+            logger.warning("%s: VWAP filter error (%s) — allowing trade.", symbol, e)
+            return True
+
     # ── Main loop ──────────────────────────────────────────────────────
     def run(self) -> None:
         logger.info("Paper trader started for: %s", self.symbols)
@@ -184,6 +281,10 @@ class PaperTrader:
             missing = [f"{l['strike']}{l['option_type']}" for l in rec["legs"] if not l.get("ltp")]
             if missing:
                 logger.warning("%s: no LTP for %s — no trade.", symbol, ", ".join(missing))
+                return
+            # ── VWAP filter (2-layer) — must pass before opening position ──
+            if not self._vwap_layers_pass(symbol, signal, forecast):
+                logger.info("%s: VWAP filter blocked trade — skipping.", symbol)
                 return
             self._open_paper_position(symbol, rec, signal, now)
         except Exception as e:
